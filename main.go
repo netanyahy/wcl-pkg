@@ -5,6 +5,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
@@ -13,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -20,13 +22,15 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
+	"unsafe"
 )
 
 const (
 	defaultRepoURL    = "https://pkg.ptzcats.ru"
 	defaultFallbackIP = "192.168.5.45"
-	version           = "0.3.4"
+	version           = "0.3.5"
 )
 
 var (
@@ -51,16 +55,16 @@ func configFile() string   { return rootPath("/etc/wcl-pkg.conf") }
 
 // Protected paths that must never be overwritten on White Cat Linux (LFS)
 var protectedExact = map[string]bool{
-	"etc/passwd":      true,
-	"etc/shadow":      true,
-	"etc/group":       true,
-	"etc/gshadow":     true,
-	"etc/fstab":       true,
-	"etc/os-release":  true,
-	"etc/lsb-release": true,
-	"etc/hostname":    true,
-	"etc/hosts":       true,
-	"etc/resolv.conf": true,
+	"etc/passwd":            true,
+	"etc/shadow":            true,
+	"etc/group":             true,
+	"etc/gshadow":           true,
+	"etc/fstab":             true,
+	"etc/os-release":        true,
+	"etc/lsb-release":       true,
+	"etc/hostname":          true,
+	"etc/hosts":             true,
+	"etc/resolv.conf":       true,
 	"etc/inittab":           true,
 	"etc/wcl-pkg.conf":      true,
 	"etc/sudoers":           true,
@@ -256,10 +260,11 @@ func cmdSync() error {
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("HTTP %d from %s", resp.StatusCode, url)
 	}
-	data, err := io.ReadAll(resp.Body)
-	if err != nil {
+	var buf bytes.Buffer
+	if err := copyDownload(&buf, resp, resp.ContentLength); err != nil {
 		return err
 	}
+	data := buf.Bytes()
 	var idx RepoIndex
 	if err := json.Unmarshal(data, &idx); err != nil {
 		return fmt.Errorf("invalid index.json: %w", err)
@@ -406,6 +411,134 @@ func cmdInfo(name string) error {
 	return nil
 }
 
+// Linux terminals report their current width through TIOCGWINSZ.
+func columns() int {
+	var win [4]uint16
+	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, os.Stdout.Fd(), syscall.TIOCGWINSZ, uintptr(unsafe.Pointer(&win)))
+	if errno != 0 || os.Getenv("TERM") == "dumb" {
+		return 0
+	}
+	if win[1] == 0 {
+		return 80
+	}
+	return int(win[1])
+}
+
+type meter struct {
+	start, last time.Time
+	total, n    int64
+}
+
+func (m *meter) draw(done bool) {
+	now := time.Now()
+	if !done && now.Sub(m.last) < 100*time.Millisecond {
+		return
+	}
+	m.last = now
+	width := columns() - 1
+	if width < 1 {
+		return
+	}
+	rate := float64(m.n) / math.Max(now.Sub(m.start).Seconds(), 0.001)
+	label := formatSize(m.n)
+	if m.total > 0 {
+		label += " / " + formatSize(m.total)
+	}
+	speed := formatSize(int64(rate)) + "/s"
+	eta := ""
+	pct := " --%"
+	fraction := 0.0
+	if m.total > 0 {
+		fraction = math.Min(1, float64(m.n)/float64(m.total))
+		pct = fmt.Sprintf("%3d%%", int(100*fraction))
+		if rate > 0 && m.total > m.n {
+			eta = "ETA " + (time.Duration(math.Ceil(float64(m.total-m.n)/rate)) * time.Second).String()
+		}
+	}
+	tail := ""
+	for _, part := range []string{label, speed, eta} {
+		if part != "" && len(tail)+len(part)+17 <= width {
+			tail += "  " + part
+		}
+	}
+	length := min(50, width-len(pct)-len(tail)-3)
+	line := pct
+	if length > 0 {
+		filled := int(float64(length) * fraction)
+		bar := strings.Repeat("=", filled)
+		if filled < length {
+			bar += ">" + strings.Repeat(" ", length-filled-1)
+		}
+		line += " [" + bar + "]" + tail
+	}
+	if len(line) > width {
+		line = line[:width]
+	}
+	fmt.Printf("\r\033[2K%s", line)
+}
+
+func (m *meter) Write(p []byte) (int, error) {
+	m.n += int64(len(p))
+	m.draw(false)
+	return len(p), nil
+}
+
+func copyDownload(dst io.Writer, resp *http.Response, total int64) error {
+	if total <= 0 {
+		total = resp.ContentLength
+	}
+	if columns() == 0 {
+		_, err := io.Copy(dst, resp.Body)
+		return err
+	}
+	m := &meter{start: time.Now(), total: total}
+	m.draw(false)
+	_, err := io.Copy(io.MultiWriter(dst, m), resp.Body)
+	m.draw(true)
+	fmt.Println()
+	return err
+}
+
+// Replace a running executable via rename, never by truncating its inode.
+func replaceManager(src string) error {
+	dest := rootPath("/usr/bin/wcl-pkg")
+	dir := filepath.Dir(dest)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return err
+	}
+	st, err := os.Lstat(src)
+	if err != nil {
+		return err
+	}
+	if !st.Mode().IsRegular() || st.Size() == 0 {
+		return errors.New("invalid wcl-pkg executable")
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.CreateTemp(dir, ".wcl-pkg-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(out.Name())
+	defer out.Close()
+	if _, err = io.Copy(out, in); err != nil {
+		return err
+	}
+	if err = out.Chmod(0755); err != nil {
+		return err
+	}
+	if err = out.Sync(); err != nil {
+		return err
+	}
+	if err = out.Close(); err != nil {
+		return err
+	}
+	return os.Rename(out.Name(), dest)
+}
+
 func downloadAndVerify(p Package) (string, error) {
 	if err := ensureDirs(); err != nil {
 		return "", err
@@ -417,7 +550,7 @@ func downloadAndVerify(p Package) (string, error) {
 		}
 	}
 	url := getRepoURL() + "/" + strings.TrimLeft(p.URL, "/")
-	fmt.Printf("Downloading %s (%.1f KB)...\n", p.Filename, float64(p.Size)/1024.0)
+	fmt.Printf("Downloading %s (%s)...\n", p.Filename, formatSize(p.Size))
 	resp, err := httpGetWithFallback(url)
 	if err != nil {
 		return "", err
@@ -432,7 +565,7 @@ func downloadAndVerify(p Package) (string, error) {
 		return "", err
 	}
 	h := sha256.New()
-	_, copyErr := io.Copy(io.MultiWriter(f, h), resp.Body)
+	copyErr := copyDownload(io.MultiWriter(f, h), resp, p.Size)
 	closeErr := f.Close()
 	if copyErr != nil {
 		os.Remove(tmp)
@@ -585,32 +718,41 @@ func installPackage(p Package) error {
 		_ = os.RemoveAll(filepath.Join(stageDir, strings.TrimSuffix(px, "/")))
 	}
 
-	// Copy staged tree onto targetRoot using tar pipe directly (no shell dependency)
-	tarSrc := exec.Command("tar", "-C", stageDir, "-cf", "-", ".")
-	tarDst := exec.Command("tar", "-C", targetRoot, "-xp", "--keep-directory-symlink", "--no-overwrite-dir", "-f", "-")
-	cPipe, err := tarSrc.StdoutPipe()
-	if err != nil {
-		return err
-	}
-	tarDst.Stdin = cPipe
-	var srcErr, dstErr strings.Builder
-	tarSrc.Stderr = &srcErr
-	tarDst.Stderr = &dstErr
-	if err := tarSrc.Start(); err != nil {
-		return err
-	}
-	if err := tarDst.Start(); err != nil {
-		_ = tarSrc.Process.Kill()
-		return err
-	}
-	if err := tarSrc.Wait(); err != nil {
-		_ = tarDst.Wait()
-		return fmt.Errorf("tar src failed: %v\n%s", err, srcErr.String())
-	}
-	if err := tarDst.Wait(); err != nil {
-		return fmt.Errorf("install copy failed: %v\n%s", err, dstErr.String())
-	}
+	if p.Name == "wcl-pkg" {
+		if len(installedFiles) != 1 || installedFiles[0] != "/usr/bin/wcl-pkg" {
+			return errors.New("unexpected wcl-pkg layout")
+		}
+		if err := replaceManager(filepath.Join(stageDir, "usr/bin/wcl-pkg")); err != nil {
+			return err
+		}
+	} else {
+		// Copy staged tree onto targetRoot using tar pipe directly (no shell dependency)
+		tarSrc := exec.Command("tar", "-C", stageDir, "-cf", "-", ".")
+		tarDst := exec.Command("tar", "-C", targetRoot, "-xp", "--keep-directory-symlink", "--no-overwrite-dir", "-f", "-")
+		cPipe, err := tarSrc.StdoutPipe()
+		if err != nil {
+			return err
+		}
+		tarDst.Stdin = cPipe
+		var srcErr, dstErr strings.Builder
+		tarSrc.Stderr = &srcErr
+		tarDst.Stderr = &dstErr
+		if err := tarSrc.Start(); err != nil {
+			return err
+		}
+		if err := tarDst.Start(); err != nil {
+			_ = tarSrc.Process.Kill()
+			return err
+		}
+		if err := tarSrc.Wait(); err != nil {
+			_ = tarDst.Wait()
+			return fmt.Errorf("tar src failed: %v\n%s", err, srcErr.String())
+		}
+		if err := tarDst.Wait(); err != nil {
+			return fmt.Errorf("install copy failed: %v\n%s", err, dstErr.String())
+		}
 
+	}
 	// Run Slackware doinst.sh symlinks if present (only ln -sf lines for safety)
 	if hasDoinst {
 		if err := applySafeDoinst(txzPath); err != nil {
@@ -1026,6 +1168,14 @@ func cmdUpdate(args []string, autoYes bool) error {
 		return err
 	}
 	inst := loadInstalled()
+	// Standalone installations on the live system have no package record.
+	if targetRoot == "/" {
+		if _, ok := inst["wcl-pkg"]; !ok {
+			if st, e := os.Stat("/usr/bin/wcl-pkg"); e == nil && st.Mode().IsRegular() {
+				inst["wcl-pkg"] = InstalledRecord{Name: "wcl-pkg", Version: version + "-1"}
+			}
+		}
+	}
 	if len(inst) == 0 {
 		fmt.Println("No packages installed via wcl-pkg yet.")
 		return nil
@@ -1123,7 +1273,7 @@ Usage:
   search <query>                Search packages by name or description
   info <pkg>                    Show package details
   install [-y] <pkg>...         Download, verify SHA256, and install packages
-  update [-y] [pkg...|all]      Sync index and update installed packages
+  update [-y] [pkg...|all]      Update installed packages including wcl-pkg
   remove [-y] <pkg>...          Remove installed package files
 `, version, getRepoURL())
 }
